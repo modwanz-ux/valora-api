@@ -12,16 +12,16 @@ const AVATAR_DIR = path.join(DATA_DIR, 'avatars');
 const DB_FILE = path.join(DATA_DIR, 'accounts.json');
 const SECRET_FILE = path.join(DATA_DIR, '.secret');
 
-// Optional Supabase backend (permanent PostgreSQL storage via REST API — zero extra npm packages).
+// Permanent Supabase storage via REST API (zero external npm dependencies).
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
 const SUPABASE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
 const USE_SUPABASE = Boolean(SUPABASE_URL && SUPABASE_KEY);
 
 const USERNAME_RE = /^[a-zA-Z0-9._]{3,24}$/;
-const MAX_JSON_BYTES = 7 * 1024 * 1024; // ~7 MB (supports base64 profile photos up to ~5 MB)
+const MAX_JSON_BYTES = 7 * 1024 * 1024;
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
 
-if (!USE_SUPABASE) {
+if (!USE_SUPABASE && !process.env.VERCEL) {
   fs.mkdirSync(AVATAR_DIR, { recursive: true });
 }
 
@@ -29,12 +29,12 @@ function loadOrCreateSecret() {
   if (process.env.VALORA_SECRET && process.env.VALORA_SECRET.length >= 16) {
     return process.env.VALORA_SECRET;
   }
-  if (!USE_SUPABASE && fs.existsSync(SECRET_FILE)) {
+  if (!USE_SUPABASE && !process.env.VERCEL && fs.existsSync(SECRET_FILE)) {
     const existing = fs.readFileSync(SECRET_FILE, 'utf8').trim();
     if (existing.length >= 16) return existing;
   }
   const generated = crypto.randomBytes(32).toString('hex');
-  if (!USE_SUPABASE) {
+  if (!USE_SUPABASE && !process.env.VERCEL) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.writeFileSync(SECRET_FILE, generated, { mode: 0o600 });
   }
@@ -47,11 +47,14 @@ const TOKEN_SECRET = loadOrCreateSecret();
 
 async function sbRequest(restPath, options = {}) {
   const url = `${SUPABASE_URL}/rest/v1/${restPath}`;
+  // Supports both legacy JWT service_role keys (eyJ...) and new sb_secret_... keys
+  const authHeaders = SUPABASE_KEY.startsWith('eyJ')
+    ? { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` }
+    : { apikey: SUPABASE_KEY };
   const res = await fetch(url, {
     method: options.method || 'GET',
     headers: {
-      apikey: SUPABASE_KEY,
-      Authorization: `Bearer ${SUPABASE_KEY}`,
+      ...authHeaders,
       'Content-Type': 'application/json',
       ...(options.headers || {}),
     },
@@ -228,6 +231,16 @@ function sendJson(res, status, data) {
 }
 
 function readJsonBody(req) {
+  if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+    return Promise.resolve(req.body);
+  }
+  if (typeof req.body === 'string' && req.body.length > 0) {
+    try {
+      return Promise.resolve(JSON.parse(req.body));
+    } catch {
+      return Promise.reject(new Error('INVALID_JSON'));
+    }
+  }
   return new Promise((resolve, reject) => {
     let total = 0;
     const chunks = [];
@@ -262,9 +275,9 @@ async function authenticate(req) {
   return rec;
 }
 
-// ---------------- HTTP Server ----------------
+// ---------------- Request Handler (Vercel + Local Node.js) ----------------
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
   const pathname = url.pathname;
 
@@ -278,8 +291,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
-    // Health check
-    if (req.method === 'GET' && pathname === '/health') {
+    // Root / Health check
+    if (req.method === 'GET' && (pathname === '/' || pathname === '/health' || pathname === '/api/health')) {
       const accounts = await countAccounts();
       return sendJson(res, 200, {
         ok: true,
@@ -421,10 +434,15 @@ const server = http.createServer(async (req, res) => {
     console.error('[valora-api] error:', err);
     return sendJson(res, 500, { ok: false, error: 'Terjadi kesalahan server.' });
   }
-});
+}
 
-server.listen(PORT, HOST, () => {
-  console.log(
-    `valora-api listening on http://${HOST}:${PORT} (storage: ${USE_SUPABASE ? 'supabase' : `local:${DATA_DIR}`})`
-  );
-});
+module.exports = handleRequest;
+
+if (require.main === module) {
+  const server = http.createServer(handleRequest);
+  server.listen(PORT, HOST, () => {
+    console.log(
+      `valora-api listening on http://${HOST}:${PORT} (storage: ${USE_SUPABASE ? 'supabase' : `local:${DATA_DIR}`})`
+    );
+  });
+}
