@@ -279,7 +279,8 @@ async function authenticate(req) {
 
 async function handleRequest(req, res) {
   const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
-  const pathname = url.pathname;
+  const rawPath = url.searchParams.get('__path') || url.pathname;
+  const pathname = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
