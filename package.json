@@ -1,0 +1,13 @@
+{
+  "name": "valora-api",
+  "version": "1.0.0",
+  "description": "Lightweight zero-dependency Auth & Profile API for VALORA Music (Termux + Cloud ready)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT"
+}

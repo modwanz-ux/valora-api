@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: valora-api
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: VALORA_SECRET
+        generateValue: true
+      - key: DATA_DIR
+        value: /tmp/valora-data
