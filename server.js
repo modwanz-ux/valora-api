@@ -12,28 +12,60 @@ const AVATAR_DIR = path.join(DATA_DIR, 'avatars');
 const DB_FILE = path.join(DATA_DIR, 'accounts.json');
 const SECRET_FILE = path.join(DATA_DIR, '.secret');
 
+// Optional Supabase backend (permanent PostgreSQL storage via REST API — zero extra npm packages).
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+const SUPABASE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+const USE_SUPABASE = Boolean(SUPABASE_URL && SUPABASE_KEY);
+
 const USERNAME_RE = /^[a-zA-Z0-9._]{3,24}$/;
 const MAX_JSON_BYTES = 7 * 1024 * 1024; // ~7 MB (supports base64 profile photos up to ~5 MB)
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
 
-fs.mkdirSync(AVATAR_DIR, { recursive: true });
+if (!USE_SUPABASE) {
+  fs.mkdirSync(AVATAR_DIR, { recursive: true });
+}
 
 function loadOrCreateSecret() {
   if (process.env.VALORA_SECRET && process.env.VALORA_SECRET.length >= 16) {
     return process.env.VALORA_SECRET;
   }
-  if (fs.existsSync(SECRET_FILE)) {
+  if (!USE_SUPABASE && fs.existsSync(SECRET_FILE)) {
     const existing = fs.readFileSync(SECRET_FILE, 'utf8').trim();
     if (existing.length >= 16) return existing;
   }
   const generated = crypto.randomBytes(32).toString('hex');
-  fs.writeFileSync(SECRET_FILE, generated, { mode: 0o600 });
+  if (!USE_SUPABASE) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(SECRET_FILE, generated, { mode: 0o600 });
+  }
   return generated;
 }
 
 const TOKEN_SECRET = loadOrCreateSecret();
 
-function readDb() {
+// ---------------- Storage Layer (Supabase REST or Local JSON) ----------------
+
+async function sbRequest(restPath, options = {}) {
+  const url = `${SUPABASE_URL}/rest/v1/${restPath}`;
+  const res = await fetch(url, {
+    method: options.method || 'GET',
+    headers: {
+      apikey: SUPABASE_KEY,
+      Authorization: `Bearer ${SUPABASE_KEY}`,
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+    },
+    body: options.body ? JSON.stringify(options.body) : undefined,
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`SUPABASE_${res.status}: ${errText.slice(0, 300)}`);
+  }
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
+}
+
+function readLocalDb() {
   try {
     if (!fs.existsSync(DB_FILE)) return { accounts: {} };
     const parsed = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
@@ -46,11 +78,84 @@ function readDb() {
   }
 }
 
-function writeDb(db) {
+function writeLocalDb(db) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
   const tmp = `${DB_FILE}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(db, null, 2));
   fs.renameSync(tmp, DB_FILE);
 }
+
+async function getAccount(usernameLower) {
+  if (USE_SUPABASE) {
+    const rows = await sbRequest(
+      `valora_accounts?username_lower=eq.${encodeURIComponent(usernameLower)}&select=*&limit=1`
+    );
+    const row = Array.isArray(rows) ? rows[0] : null;
+    if (!row) return null;
+    return {
+      username: row.username,
+      usernameLower: row.username_lower,
+      salt: row.salt,
+      hash: row.hash,
+      avatarDataUrl: row.avatar_data_url || null,
+      avatarFile: null,
+      tokenVersion: Number(row.token_version || 1),
+      createdAt: Number(row.created_at || 0),
+    };
+  }
+  return readLocalDb().accounts[usernameLower] || null;
+}
+
+async function countAccounts() {
+  if (USE_SUPABASE) {
+    const rows = await sbRequest('valora_accounts?select=username_lower');
+    return Array.isArray(rows) ? rows.length : 0;
+  }
+  return Object.keys(readLocalDb().accounts).length;
+}
+
+async function createAccount(rec) {
+  if (USE_SUPABASE) {
+    await sbRequest('valora_accounts', {
+      method: 'POST',
+      headers: { Prefer: 'return=minimal' },
+      body: {
+        username_lower: rec.usernameLower,
+        username: rec.username,
+        salt: rec.salt,
+        hash: rec.hash,
+        avatar_data_url: null,
+        token_version: rec.tokenVersion,
+        created_at: rec.createdAt,
+      },
+    });
+    return;
+  }
+  const db = readLocalDb();
+  db.accounts[rec.usernameLower] = rec;
+  writeLocalDb(db);
+}
+
+async function updateAccount(usernameLower, patch) {
+  if (USE_SUPABASE) {
+    const body = {};
+    if (patch.avatarDataUrl !== undefined) body.avatar_data_url = patch.avatarDataUrl;
+    if (patch.tokenVersion !== undefined) body.token_version = patch.tokenVersion;
+    await sbRequest(`valora_accounts?username_lower=eq.${encodeURIComponent(usernameLower)}`, {
+      method: 'PATCH',
+      headers: { Prefer: 'return=minimal' },
+      body,
+    });
+    return;
+  }
+  const db = readLocalDb();
+  if (db.accounts[usernameLower]) {
+    Object.assign(db.accounts[usernameLower], patch);
+    writeLocalDb(db);
+  }
+}
+
+// ---------------- Auth Helpers ----------------
 
 function hashPassword(password, saltHex) {
   const salt = saltHex ? Buffer.from(saltHex, 'hex') : crypto.randomBytes(16);
@@ -97,9 +202,14 @@ function baseUrl(req) {
 }
 
 function publicAccount(req, rec) {
+  const avatarUrl = rec.avatarDataUrl
+    ? rec.avatarDataUrl
+    : rec.avatarFile
+      ? `${baseUrl(req)}/avatars/${rec.avatarFile}`
+      : null;
   return {
     username: rec.username,
-    avatarUrl: rec.avatarFile ? `${baseUrl(req)}/avatars/${rec.avatarFile}` : null,
+    avatarUrl,
     createdAt: rec.createdAt,
   };
 }
@@ -142,15 +252,17 @@ function readJsonBody(req) {
   });
 }
 
-function authenticate(req, db) {
+async function authenticate(req) {
   const auth = req.headers.authorization || '';
   if (!auth.startsWith('Bearer ')) return null;
   const claims = verifyToken(auth.slice(7).trim());
   if (!claims || !claims.u) return null;
-  const rec = db.accounts[claims.u];
+  const rec = await getAccount(claims.u);
   if (!rec || rec.tokenVersion !== claims.v) return null;
   return rec;
 }
+
+// ---------------- HTTP Server ----------------
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
@@ -165,31 +277,32 @@ const server = http.createServer(async (req, res) => {
     return res.end();
   }
 
-  // Health check
-  if (req.method === 'GET' && pathname === '/health') {
-    const db = readDb();
-    return sendJson(res, 200, {
-      ok: true,
-      service: 'valora-api',
-      accounts: Object.keys(db.accounts).length,
-      uptimeSec: Math.round(process.uptime()),
-    });
-  }
-
-  // Serve profile avatars
-  if (req.method === 'GET' && pathname.startsWith('/avatars/')) {
-    const fileName = path.basename(pathname.slice('/avatars/'.length));
-    if (!/^[a-zA-Z0-9._-]+$/.test(fileName)) return sendJson(res, 400, { ok: false, error: 'Invalid filename' });
-    const fullPath = path.join(AVATAR_DIR, fileName);
-    if (!fs.existsSync(fullPath)) return sendJson(res, 404, { ok: false, error: 'Not found' });
-    const ext = path.extname(fileName).toLowerCase();
-    const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
-    const data = fs.readFileSync(fullPath);
-    res.writeHead(200, { 'Content-Type': mime, 'Content-Length': data.length, 'Cache-Control': 'public, max-age=86400' });
-    return res.end(data);
-  }
-
   try {
+    // Health check
+    if (req.method === 'GET' && pathname === '/health') {
+      const accounts = await countAccounts();
+      return sendJson(res, 200, {
+        ok: true,
+        service: 'valora-api',
+        storage: USE_SUPABASE ? 'supabase' : 'local',
+        accounts,
+        uptimeSec: Math.round(process.uptime()),
+      });
+    }
+
+    // Serve local profile avatars (local storage mode)
+    if (req.method === 'GET' && pathname.startsWith('/avatars/')) {
+      const fileName = path.basename(pathname.slice('/avatars/'.length));
+      if (!/^[a-zA-Z0-9._-]+$/.test(fileName)) return sendJson(res, 400, { ok: false, error: 'Invalid filename' });
+      const fullPath = path.join(AVATAR_DIR, fileName);
+      if (!fs.existsSync(fullPath)) return sendJson(res, 404, { ok: false, error: 'Not found' });
+      const ext = path.extname(fileName).toLowerCase();
+      const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+      const data = fs.readFileSync(fullPath);
+      res.writeHead(200, { 'Content-Type': mime, 'Content-Length': data.length, 'Cache-Control': 'public, max-age=86400' });
+      return res.end(data);
+    }
+
     // Register
     if (req.method === 'POST' && pathname === '/api/auth/register') {
       const body = await readJsonBody(req);
@@ -205,9 +318,8 @@ const server = http.createServer(async (req, res) => {
       if (password.length < 6) return sendJson(res, 400, { ok: false, error: 'Password minimal 6 karakter.' });
       if (password !== confirmPassword) return sendJson(res, 400, { ok: false, error: 'Ulangi password tidak cocok.' });
 
-      const db = readDb();
       const lower = username.toLowerCase();
-      if (db.accounts[lower]) {
+      if (await getAccount(lower)) {
         return sendJson(res, 409, { ok: false, error: `Username @${username} sudah digunakan. Pilih username lain.` });
       }
 
@@ -217,12 +329,12 @@ const server = http.createServer(async (req, res) => {
         usernameLower: lower,
         salt,
         hash,
+        avatarDataUrl: null,
         avatarFile: null,
         tokenVersion: 1,
         createdAt: Date.now(),
       };
-      db.accounts[lower] = rec;
-      writeDb(db);
+      await createAccount(rec);
 
       const token = signToken(lower, rec.tokenVersion);
       return sendJson(res, 201, { ok: true, token, account: publicAccount(req, rec) });
@@ -237,9 +349,8 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { ok: false, error: 'Masukkan username dan password.' });
       }
 
-      const db = readDb();
       const lower = username.toLowerCase();
-      const rec = db.accounts[lower];
+      const rec = await getAccount(lower);
       if (!rec || !verifyPassword(password, rec.salt, rec.hash)) {
         return sendJson(res, 401, { ok: false, error: 'Username atau password salah.' });
       }
@@ -250,16 +361,14 @@ const server = http.createServer(async (req, res) => {
 
     // Current session
     if (req.method === 'GET' && pathname === '/api/auth/me') {
-      const db = readDb();
-      const rec = authenticate(req, db);
+      const rec = await authenticate(req);
       if (!rec) return sendJson(res, 401, { ok: false, error: 'Sesi tidak valid atau sudah keluar.' });
       return sendJson(res, 200, { ok: true, account: publicAccount(req, rec) });
     }
 
-    // Upload / update profile photo (base64 JSON)
+    // Upload / update profile photo
     if (req.method === 'POST' && pathname === '/api/auth/avatar') {
-      const db = readDb();
-      const rec = authenticate(req, db);
+      const rec = await authenticate(req);
       if (!rec) return sendJson(res, 401, { ok: false, error: 'Sesi tidak valid.' });
 
       const body = await readJsonBody(req);
@@ -272,23 +381,31 @@ const server = http.createServer(async (req, res) => {
       }
 
       const mime = String(body.mimeType || 'image/jpeg').toLowerCase();
-      const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
-      const safeName = rec.usernameLower.replace(/[^a-z0-9._]/g, '_');
-      const fileName = `avatar_${safeName}_${Date.now()}.${ext}`;
-      fs.writeFileSync(path.join(AVATAR_DIR, fileName), buf);
+      const safeMime = mime.includes('png') ? 'image/png' : mime.includes('webp') ? 'image/webp' : 'image/jpeg';
+      const ext = safeMime === 'image/png' ? 'png' : safeMime === 'image/webp' ? 'webp' : 'jpg';
 
-      rec.avatarFile = fileName;
-      writeDb(db);
+      if (USE_SUPABASE) {
+        const dataUrl = `data:${safeMime};base64,${buf.toString('base64')}`;
+        await updateAccount(rec.usernameLower, { avatarDataUrl: dataUrl });
+        rec.avatarDataUrl = dataUrl;
+      } else {
+        fs.mkdirSync(AVATAR_DIR, { recursive: true });
+        const safeName = rec.usernameLower.replace(/[^a-z0-9._]/g, '_');
+        const fileName = `avatar_${safeName}_${Date.now()}.${ext}`;
+        fs.writeFileSync(path.join(AVATAR_DIR, fileName), buf);
+        await updateAccount(rec.usernameLower, { avatarFile: fileName });
+        rec.avatarFile = fileName;
+      }
+
       return sendJson(res, 200, { ok: true, account: publicAccount(req, rec) });
     }
 
     // Logout (invalidate existing token)
     if (req.method === 'POST' && pathname === '/api/auth/logout') {
-      const db = readDb();
-      const rec = authenticate(req, db);
+      const rec = await authenticate(req);
       if (rec) {
-        rec.tokenVersion = (rec.tokenVersion || 1) + 1;
-        writeDb(db);
+        const nextVersion = (rec.tokenVersion || 1) + 1;
+        await updateAccount(rec.usernameLower, { tokenVersion: nextVersion });
       }
       return sendJson(res, 200, { ok: true });
     }
@@ -307,5 +424,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`valora-api listening on http://${HOST}:${PORT} (data: ${DATA_DIR})`);
+  console.log(
+    `valora-api listening on http://${HOST}:${PORT} (storage: ${USE_SUPABASE ? 'supabase' : `local:${DATA_DIR}`})`
+  );
 });
