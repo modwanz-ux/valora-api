@@ -109,6 +109,31 @@ async function getAccount(usernameLower) {
   return readLocalDb().accounts[usernameLower] || null;
 }
 
+async function searchAccounts(rawQuery, rawLimit) {
+  const q = String(rawQuery || '').trim().toLowerCase().replace(/[*(),%]/g, '');
+  const limit = Math.max(1, Math.min(30, Number(rawLimit) || 20));
+  if (USE_SUPABASE) {
+    const filter = q
+      ? `username_lower=ilike.*${encodeURIComponent(q)}*&`
+      : '';
+    const rows = await sbRequest(
+      `valora_accounts?${filter}select=username,username_lower,avatar_data_url,created_at&order=created_at.desc&limit=${limit}`
+    );
+    return (Array.isArray(rows) ? rows : []).map((row) => ({
+      username: row.username,
+      usernameLower: row.username_lower,
+      avatarDataUrl: row.avatar_data_url || null,
+      avatarFile: null,
+      createdAt: Number(row.created_at || 0),
+    }));
+  }
+  const all = Object.values(readLocalDb().accounts || {});
+  return all
+    .filter((rec) => !q || String(rec.usernameLower || rec.username || '').toLowerCase().includes(q))
+    .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
+    .slice(0, limit);
+}
+
 async function countAccounts() {
   if (USE_SUPABASE) {
     const rows = await sbRequest('valora_accounts?select=username_lower');
@@ -422,6 +447,28 @@ async function handleRequest(req, res) {
         await updateAccount(rec.usernameLower, { tokenVersion: nextVersion });
       }
       return sendJson(res, 200, { ok: true });
+    }
+
+    // Search registered VALORA users (public profile fields only)
+    if (req.method === 'GET' && pathname === '/api/users/search') {
+      const q = url.searchParams.get('q') || '';
+      const limit = url.searchParams.get('limit') || '20';
+      const rows = await searchAccounts(q, limit);
+      const users = rows.map((rec) => publicAccount(req, rec));
+      return sendJson(res, 200, { ok: true, users });
+    }
+
+    // Fetch single public user profile by username
+    if (req.method === 'GET' && pathname === '/api/users/profile') {
+      const rawUsername = String(url.searchParams.get('username') || '').trim();
+      if (!rawUsername) {
+        return sendJson(res, 400, { ok: false, error: 'Parameter username wajib diisi.' });
+      }
+      const rec = await getAccount(rawUsername.toLowerCase());
+      if (!rec) {
+        return sendJson(res, 404, { ok: false, error: 'Pengguna tidak ditemukan.' });
+      }
+      return sendJson(res, 200, { ok: true, user: publicAccount(req, rec) });
     }
 
     return sendJson(res, 404, { ok: false, error: 'Endpoint tidak ditemukan.' });
